@@ -803,6 +803,16 @@ fn preview(sess: &Session, c: &ChatRow) -> String {
     full.chars().take(60).collect()
 }
 
+/// "Draft: text" for a chat with unsent text, and the byte length of the label.
+fn draft_preview(c: &ChatRow) -> Option<(usize, String)> {
+    let text = c.draft.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    let label = format!("{}: ", t!("msg.draft"));
+    Some((label.len(), (label + &text).chars().take(60).collect()))
+}
+
 /// Who did a "/me" action (XEP-0245): the nick in groups, our name or the contact's in a chat.
 fn action_name(sess: &Session, peer: &str, is_room: bool, m: &Msg) -> String {
     if is_room {
@@ -1205,8 +1215,11 @@ impl App {
                 let typing = sess.typing.get(&c.peer).is_some_and(|(_, at)| at.elapsed().as_secs() < 30);
                 let peer = c.peer.clone();
                 let pinned = sess.pinned.contains(&c.peer);
-                let sub = if typing { t!("typing").to_string() } else { preview(sess, c) };
-                let locked = c.last.as_ref().is_some_and(|m| m.enc > 0);
+                // A chat left with unsent text shows it instead of the last message, like Telegram.
+                let draft = (!active && !typing).then(|| draft_preview(c)).flatten();
+                let draft_label = draft.as_ref().map_or(0, |(n, _)| *n);
+                let sub = if typing { t!("typing").to_string() } else if let Some((_, d)) = draft { d } else { preview(sess, c) };
+                let locked = draft_label == 0 && c.last.as_ref().is_some_and(|m| m.enc > 0);
                 // The row is filled with the accent: its text must contrast with it (not always white).
                 let on_acc = style::on_color(p.accent);
                 let (title_c, sub_c, time_c) = if active { (on_acc, on_acc.opacity(0.75), on_acc.opacity(0.75)) } else { (p.text, if typing { p.accent } else { p.muted }, p.muted) };
@@ -1246,7 +1259,9 @@ impl App {
                                     .gap_1()
                                     .items_center()
                                     .when(locked && !typing, |d| d.child(Icon::new(IconName::Lock).xsmall().text_color(sub_c)))
-                                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(sub_c).child(sub))
+                                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(sub_c).child(StyledText::new(sub).with_highlights(
+                                        (draft_label > 0).then(|| (0..draft_label, HighlightStyle { color: Some(p.danger), ..Default::default() })),
+                                    )))
                                     .when(c.unread > 0, |d| {
                                         d.child(
                                             div()

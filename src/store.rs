@@ -178,6 +178,8 @@ pub struct ChatRow {
     /// "auto" (OMEMO 2 or legacy OMEMO when the contact supports it), "omemo2", "omemo-legacy",
     /// "pgp" or "plain". "" (never chosen) and the former "omemo" mean "omemo-legacy".
     pub enc: String,
+    /// Unsent text of the composer, back in it when the chat is opened again.
+    pub draft: String,
 }
 
 pub struct Store {
@@ -216,6 +218,7 @@ impl Store {
         let _ = db.execute_batch("ALTER TABLE messages ADD COLUMN occupant TEXT");
         // XEP-0428 quote a reply came with: all we show of an original we do not have.
         let _ = db.execute_batch("ALTER TABLE messages ADD COLUMN reply_quote TEXT");
+        let _ = db.execute_batch("ALTER TABLE chats ADD COLUMN draft TEXT NOT NULL DEFAULT ''");
         // SQLite's LOWER/LIKE only fold ASCII; search needs Cyrillic too.
         db.create_scalar_function("ulower", 1, rusqlite::functions::FunctionFlags::SQLITE_UTF8 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
             Ok(ctx.get::<String>(0)?.to_lowercase())
@@ -503,7 +506,7 @@ impl Store {
     }
 
     pub fn chats(&self) -> Vec<ChatRow> {
-        let mut stmt = self.db.prepare("SELECT peer, name, is_room, nick, unread, in_roster, subscription, enc FROM chats").unwrap();
+        let mut stmt = self.db.prepare("SELECT peer, name, is_room, nick, unread, in_roster, subscription, enc, draft FROM chats").unwrap();
         let rows: Vec<ChatRow> = stmt
             .query_map([], |r| {
                 Ok(ChatRow {
@@ -516,6 +519,7 @@ impl Store {
                     subscription: r.get(6)?,
                     last: None,
                     enc: r.get(7)?,
+                    draft: r.get(8)?,
                 })
             })
             .unwrap()
@@ -529,8 +533,8 @@ impl Store {
 
     pub fn save_chat(&self, c: &ChatRow) {
         let _ = self.db.execute(
-            "INSERT OR REPLACE INTO chats(peer, name, is_room, nick, unread, in_roster, subscription, enc) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![c.peer, c.name, c.is_room, c.nick, c.unread, c.in_roster, c.subscription, c.enc],
+            "INSERT OR REPLACE INTO chats(peer, name, is_room, nick, unread, in_roster, subscription, enc, draft) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![c.peer, c.name, c.is_room, c.nick, c.unread, c.in_roster, c.subscription, c.enc, c.draft],
         );
     }
 
@@ -687,6 +691,30 @@ mod tests {
         let m = s.history("room", 1).pop().unwrap();
         assert!(m.retracted && m.body.is_empty());
         assert!(s.reactions("room").is_empty(), "reactions go with the message");
+    }
+
+    #[test]
+    fn draft_survives_a_restart() {
+        let path = std::env::temp_dir().join(format!("crabber-draft-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // A database from before drafts.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE chats(peer TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', is_room INTEGER NOT NULL DEFAULT 0,
+                    nick TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0,
+                    in_roster INTEGER NOT NULL DEFAULT 0, subscription TEXT NOT NULL DEFAULT '');
+                 INSERT INTO chats(peer) VALUES('bob');",
+            )
+            .unwrap();
+        let s = Store::open(&path).unwrap();
+        let mut bob = s.chats().pop().unwrap();
+        assert_eq!(bob.draft, "");
+        bob.draft = "не отправлено\nещё".into();
+        s.save_chat(&bob);
+        drop(s);
+        assert_eq!(Store::open(&path).unwrap().chats().pop().unwrap().draft, "не отправлено\nещё");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

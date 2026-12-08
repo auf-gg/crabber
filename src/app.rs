@@ -533,6 +533,14 @@ impl Session {
             self.store.save_chat(c);
         }
     }
+    fn draft(&self, peer: &str) -> String {
+        self.chat(peer).map(|c| c.draft.clone()).unwrap_or_default()
+    }
+    fn set_draft(&mut self, peer: &str, text: String) {
+        let Some(c) = self.chat_mut(peer).filter(|c| c.draft != text) else { return };
+        c.draft = text;
+        self.save(peer);
+    }
     /// Pinned chats first in their order, then the rest by their last message, newest first.
     fn sort_chats(&mut self) {
         let pinned = &self.pinned;
@@ -1821,7 +1829,7 @@ impl App {
             self.close_modal(cx);
         } else if let Some(sess) = self.sess.as_mut().filter(|s| s.editing.is_some()) {
             sess.editing = None;
-            self.compose.update(cx, |s, cx| s.set_value("", window, cx));
+            self.restore_draft(window, cx);
         } else if let Some(sess) = self.sess.as_mut().filter(|s| s.replying.is_some()) {
             sess.replying = None;
         } else if !self.search.read(cx).value().is_empty() {
@@ -2467,10 +2475,8 @@ impl App {
         sess.selected = Some(peer);
         sess.typing_sent = None;
         self.messages.reset(sess.history.len());
-        self.compose.update(cx, |s, cx| {
-            s.set_value("", window, cx);
-            s.focus(window, cx);
-        });
+        self.restore_draft(window, cx);
+        self.compose.update(cx, |s, cx| s.focus(window, cx));
         self.mark_read_in(window.is_window_active(), cx);
         self.update_title(Some(window));
         self.run_search(cx);
@@ -2491,9 +2497,14 @@ impl App {
     }
 
     fn on_compose_change(&mut self, cx: &mut Context<Self>) {
-        let empty = self.compose.read(cx).value().trim().is_empty();
+        let text = self.compose.read(cx).value().to_string();
+        let empty = text.trim().is_empty();
         let Some(sess) = self.sess.as_mut() else { return };
         let Some(peer) = sess.selected.clone() else { return };
+        // The text of a message being edited is not a draft.
+        if sess.editing.is_none() {
+            sess.set_draft(&peer, if empty { String::new() } else { text });
+        }
         if sess.chat(&peer).is_some_and(|c| c.is_room) {
             return;
         }
@@ -2537,12 +2548,18 @@ impl App {
         for path in std::mem::take(&mut sess.pending) {
             self.send_file(&peer, path);
         }
+        let edited = editing.is_some();
         match editing {
             Some(id) => self.send_correction(&peer, id, body),
             None if !body.trim().is_empty() => self.send_body(&peer, body, replying),
             None => {}
         }
-        self.compose.update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(sess) = self.sess.as_mut()
+            && !edited
+        {
+            sess.set_draft(&peer, String::new());
+        }
+        self.restore_draft(window, cx);
         cx.notify();
     }
 
@@ -2564,10 +2581,10 @@ impl App {
     pub fn start_reply(&mut self, m: &Msg, window: &mut Window, cx: &mut Context<Self>) {
         self.msg_menu = None;
         let Some(sess) = self.sess.as_mut() else { return };
-        if sess.editing.take().is_some() {
-            self.compose.update(cx, |s, cx| s.set_value("", window, cx));
-        }
         sess.replying = Some(m.clone());
+        if sess.editing.take().is_some() {
+            self.restore_draft(window, cx);
+        }
         self.compose.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
@@ -2655,8 +2672,14 @@ impl App {
         if let Some(sess) = self.sess.as_mut() {
             sess.editing = None;
         }
-        self.compose.update(cx, |s, cx| s.set_value("", window, cx));
+        self.restore_draft(window, cx);
         cx.notify();
+    }
+
+    /// The open chat's draft into the composer: on opening it and after editing a message.
+    fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.sess.as_ref().and_then(|s| Some(s.draft(s.selected.as_ref()?))).unwrap_or_default();
+        self.compose.update(cx, |s, cx| s.set_value(draft, window, cx));
     }
 
     /// Adds or removes our `emoji` on a message of the open chat (XEP-0444).

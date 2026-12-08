@@ -21,6 +21,7 @@
   "media.image": "Image",
   "media.file_fallback": "file",
   "msg.you": "You",
+  "msg.draft": "Draft",
   "msg.message": "Message",
   "msg.unavailable": "unavailable",
   "msg.edited": "edited",

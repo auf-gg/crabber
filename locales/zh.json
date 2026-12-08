@@ -21,6 +21,7 @@
   "media.image": "图片",
   "media.file_fallback": "文件",
   "msg.you": "你",
+  "msg.draft": "草稿",
   "msg.message": "消息",
   "msg.unavailable": "不可用",
   "msg.edited": "已编辑",

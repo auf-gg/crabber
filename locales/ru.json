@@ -21,6 +21,7 @@
   "media.image": "Изображение",
   "media.file_fallback": "файл",
   "msg.you": "Вы",
+  "msg.draft": "Черновик",
   "msg.message": "Сообщение",
   "msg.unavailable": "недоступно",
   "msg.edited": "изменено",
