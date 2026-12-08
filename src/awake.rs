@@ -1,4 +1,4 @@
-//! Keeps the computer from sleeping during a call.
+//! Keeps the computer from sleeping and the screen on during a call.
 
 /// Held for the duration of the call; dropping it lets the system sleep again.
 pub struct Awake(#[allow(dead_code)] Box<dyn Send>);
@@ -10,11 +10,43 @@ pub fn keep_awake(reason: &str) -> Option<Awake> {
 
 #[cfg(target_os = "linux")]
 mod imp {
+    /// logind keeps the system up; the session's screensaver service (KDE, DMS, hypridle,
+    /// Xfce...) keeps the screen on, which logind's idle lock does not do for them.
+    struct Inhibitors {
+        _sleep: Option<std::os::fd::OwnedFd>,
+        screen: Option<(zbus::Proxy<'static>, u32)>,
+    }
+
+    impl Drop for Inhibitors {
+        fn drop(&mut self) {
+            // Closing the connection frees it too, but not every service watches for that.
+            if let Some((saver, cookie)) = self.screen.take() {
+                let _ = std::thread::spawn(move || zbus::block_on(saver.call_method("UnInhibit", &(cookie,)))).join();
+            }
+        }
+    }
+
     pub fn keep_awake(reason: &str) -> Option<impl Send + 'static> {
         // On a plain thread: zbus::block_on must not run on one that drives a tokio runtime
         // (where the call actor runs).
         let reason = reason.to_string();
-        std::thread::spawn(move || zbus::block_on(inhibit(&reason))).join().ok().flatten()
+        std::thread::spawn(move || {
+            zbus::block_on(async {
+                let held = Inhibitors { _sleep: inhibit(&reason).await, screen: inhibit_screen(&reason).await };
+                (held._sleep.is_some() || held.screen.is_some()).then_some(held)
+            })
+        })
+        .join()
+        .ok()
+        .flatten()
+    }
+
+    async fn inhibit_screen(reason: &str) -> Option<(zbus::Proxy<'static>, u32)> {
+        let bus = zbus::Connection::session().await.ok()?;
+        let saver = zbus::Proxy::new(&bus, "org.freedesktop.ScreenSaver",
+            "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver").await.ok()?;
+        let cookie: u32 = saver.call("Inhibit", &("Crabber", reason)).await.ok()?;
+        Some((saver, cookie))
     }
 
     async fn inhibit(reason: &str) -> Option<std::os::fd::OwnedFd> {
