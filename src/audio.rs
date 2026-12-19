@@ -719,7 +719,7 @@ fn open(playback: &Arc<Mutex<Playback>>, muted: &Arc<AtomicBool>, on_frame: &Arc
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let (playback, m, on_frame) = (playback.clone(), muted.clone(), on_frame.clone());
     std::thread::spawn(move || {
-        let streams = (|| {
+        let build = || {
             let out_stream = with_device(false, |output| {
                 let out_cfg = output.default_output_config().map_err(|e| e.to_string())?;
                 let out_rate = out_cfg.sample_rate();
@@ -751,17 +751,30 @@ fn open(playback: &Arc<Mutex<Playback>>, muted: &Arc<AtomicBool>, on_frame: &Arc
                 Ok(stream)
             })?;
             Ok::<_, String>((in_stream, out_stream))
-        })();
-        match streams {
-            Ok(streams) => {
-                let _ = init_tx.send(Ok(()));
-                // Returns when the sender is dropped (hang-up or device switch).
-                let _ = stop_rx.recv();
-                drop(streams);
+        };
+        // What is plugged in. A device plugged in or pulled out mid-call reopens the streams: nothing
+        // else moves a capture to it, be it the chosen one or the new system default.
+        let plugged = || [true, false].map(|input| devices(input).into_iter().map(|d| d.id).collect::<std::collections::BTreeSet<_>>());
+        let mut seen = plugged();
+        let mut last = seen.clone();
+        let mut streams = match build() {
+            Ok(s) => Some(s),
+            Err(e) => return drop(init_tx.send(Err(e))),
+        };
+        let _ = init_tx.send(Ok(()));
+        // Runs until the sender is dropped (hang-up or device switch).
+        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(Duration::from_secs(2)) {
+            let now = plugged();
+            // Acts once the list holds still for a round: the system picks its new default meanwhile.
+            let settled = now == last;
+            last = now;
+            if streams.is_some() && (!settled || last == seen) {
+                continue;
             }
-            Err(e) => {
-                let _ = init_tx.send(Err(e));
-            }
+            seen = last.clone();
+            // Close the old streams first: some devices can't be opened twice.
+            drop(streams.take());
+            streams = build().map_err(|e| eprintln!("audio devices: {e}")).ok();
         }
     });
     init_rx.recv().map_err(|_| t!("audio.stream_ended").to_string())??;
