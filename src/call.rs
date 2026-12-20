@@ -49,6 +49,9 @@ const NS_HDREXT: &str = "urn:xmpp:jingle:apps:rtp:rtp-hdrext:0";
 const NS_SSMA: &str = "urn:xmpp:jingle:apps:rtp:ssma:0";
 pub(crate) const NS_GROUP: &str = "urn:xmpp:jingle:apps:grouping:0";
 const NS_HINTS: &str = "urn:xmpp:hints";
+/// How long an answered call may take to connect, and a dropped one to come back.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const NS_RTP_INFO: &str = "urn:xmpp:jingle:apps:rtp:info:1";
 const NS_JINGLE_ERRORS: &str = "urn:xmpp:jingle:errors:1";
 
@@ -108,6 +111,8 @@ pub enum CallState {
     Incoming,
     Connecting,
     Active,
+    /// The media connection dropped during the call; it may come back on its own.
+    Reconnecting,
     Ended(String),
 }
 
@@ -190,6 +195,12 @@ enum Msg {
     PcState(String, RTCPeerConnectionState),
     Track(String, Arc<dyn TrackRemote>),
     Timeout(String),
+    /// Still not connected a while after the call was answered.
+    ConnectTimeout(String),
+    /// Still reconnecting; the number tells which drop the timer was started for.
+    LinkTimeout(String, u32),
+    /// A device of the peer is busy: end the call unless another one has started ringing.
+    BusyCheck(String),
     Encoder(String, Source, Result<Encoder, String>),
     /// The peer asked for a keyframe of our video.
     Keyframe(String),
@@ -302,6 +313,8 @@ struct Call {
     system_buf: Arc<Mutex<VecDeque<f32>>>,
     /// Keeps the computer awake while the call is up.
     awake: Option<crate::awake::Awake>,
+    /// Counts connection drops, so a stale reconnect timer is ignored.
+    drops: u32,
 }
 
 struct Actor {
@@ -316,6 +329,18 @@ struct Actor {
 
 fn jmi(name: &str, sid: &str) -> Element {
     Element::builder(name, NS_JMI).attr(nc("id"), sid).build()
+}
+
+/// A busy device turns a call down. Not copied to our other devices: they may still answer.
+fn busy_reject(to: Jid, sid: &str) -> Message {
+    let reject = Element::builder("reject", NS_JMI).attr(nc("id"), sid).append(reason("busy")).build();
+    let mut m = chat_with(to, reject);
+    m.payloads.push(Element::builder("private", "urn:xmpp:carbons:2").build());
+    m
+}
+
+fn is_busy(el: &Element) -> bool {
+    el.get_child("reason", NS_JINGLE).is_some_and(|r| r.has_child("busy", NS_JINGLE))
 }
 
 fn chat_with(to: Jid, payload: Element) -> Message {
@@ -465,6 +490,13 @@ impl Actor {
 
     fn set_state(&mut self, state: CallState) {
         if let Some(c) = self.call.as_mut() {
+            if state == CallState::Connecting && c.state != CallState::Connecting {
+                let (sid, tx) = (c.sid.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(CONNECT_TIMEOUT).await;
+                    let _ = tx.unbounded_send(Msg::ConnectTimeout(sid));
+                });
+            }
             c.state = state.clone();
             if !matches!(state, CallState::Outgoing | CallState::Incoming) {
                 c.tone = None;
@@ -512,9 +544,20 @@ impl Actor {
                         }
                         self.set_state(CallState::Active)
                     }
+                    RTCPeerConnectionState::Disconnected => {
+                        let Some(c) = self.call.as_mut().filter(|c| c.state == CallState::Active) else { return };
+                        c.drops += 1;
+                        let (sid, drop, tx) = (c.sid.clone(), c.drops, self.tx.clone());
+                        self.set_state(CallState::Reconnecting);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(RECONNECT_TIMEOUT).await;
+                            let _ = tx.unbounded_send(Msg::LinkTimeout(sid, drop));
+                        });
+                    }
                     RTCPeerConnectionState::Failed => {
+                        let was_up = self.call.as_ref().is_some_and(|c| matches!(c.state, CallState::Active | CallState::Reconnecting));
                         self.terminate("failed-transport").await;
-                        self.end(t!("call.reason_connect_failed")).await;
+                        self.end(if was_up { t!("call.reason_link_lost") } else { t!("call.reason_connect_failed") }).await;
                     }
                     _ => {}
                 }
@@ -545,6 +588,24 @@ impl Actor {
                 if let Some(c) = self.call.as_ref().filter(|c| c.sid == sid && c.state == CallState::Outgoing) {
                     self.net.send(chat_with(c.peer_bare.clone().into(), jmi("retract", &sid)));
                     self.end(t!("call.reason_no_answer")).await;
+                }
+            }
+            Msg::ConnectTimeout(sid) => {
+                if self.call.as_ref().is_some_and(|c| c.sid == sid && c.state == CallState::Connecting) {
+                    self.terminate("timeout").await;
+                    self.end(t!("call.reason_connect_failed")).await;
+                }
+            }
+            Msg::LinkTimeout(sid, drop) => {
+                if self.call.as_ref().is_some_and(|c| c.sid == sid && c.state == CallState::Reconnecting && c.drops == drop) {
+                    self.terminate("connectivity-error").await;
+                    self.end(t!("call.reason_link_lost")).await;
+                }
+            }
+            Msg::BusyCheck(sid) => {
+                if let Some(c) = self.call.as_ref().filter(|c| c.sid == sid && c.state == CallState::Outgoing && !c.peer_ringing) {
+                    self.net.send(chat_with(c.peer_bare.clone().into(), jmi("retract", &sid)));
+                    self.end(t!("call.reason_busy")).await;
                 }
             }
             Msg::Encoder(sid, src, res) => {
@@ -782,6 +843,7 @@ impl Actor {
             system_audio: None,
             system_buf: Arc::default(),
             awake: None,
+            drops: 0,
         });
         self.emit(state);
         self.emit_media();
@@ -798,7 +860,7 @@ impl Actor {
                 }
                 let video = media("video");
                 if self.group_busy.load(std::sync::atomic::Ordering::Relaxed) {
-                    self.net.send(chat_with(from, jmi("reject", &sid)));
+                    self.net.send(busy_reject(from, &sid));
                     return;
                 }
                 if let Some(c) = self.call.as_ref() {
@@ -809,7 +871,7 @@ impl Actor {
                     // Ours lost: withdraw it and take theirs as answered; theirs lost: they yield to ours.
                     let crossed = c.initiator && c.state == CallState::Outgoing && c.pc.is_none() && c.peer_bare == from.to_bare();
                     if !crossed {
-                        self.net.send(chat_with(from, jmi("reject", &sid)));
+                        self.net.send(busy_reject(from, &sid));
                     } else if sid.as_bytes() < c.sid.as_bytes() {
                         let (ours, wanted_video) = (c.sid.clone(), c.video);
                         self.net.send(chat_with(c.peer_bare.clone().into(), jmi("retract", &ours)));
@@ -829,6 +891,18 @@ impl Actor {
                 self.emit_peer();
             }
             "retract" if self.call.as_ref().is_some_and(|c| c.sid == sid) => self.end(t!("call.reason_retracted")).await,
+            // One device of the peer is busy: the others may still ring and answer.
+            "reject" if is_busy(&el) => {
+                let Some(c) = self.call.as_ref().filter(|c| c.sid == sid && c.state == CallState::Outgoing && !from_self) else { return };
+                if !c.peer_ringing {
+                    // Give the other devices a moment to report ringing.
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        let _ = tx.unbounded_send(Msg::BusyCheck(sid));
+                    });
+                }
+            }
             "reject" if self.call.as_ref().is_some_and(|c| c.sid == sid) => {
                 let reason = if from_self { t!("call.reason_rejected_elsewhere") } else { t!("call.reason_declined") };
                 self.end(reason).await;
@@ -1828,6 +1902,16 @@ pub(crate) fn contents_to_sdp(contents: &[Element], peer_role: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_reject_is_private_and_recognised() {
+        let m = busy_reject(Jid::from_str("a@b/c").unwrap(), "s1");
+        let reject = m.payloads.iter().find(|p| p.is("reject", NS_JMI)).unwrap();
+        assert_eq!(reject.attr("id"), Some("s1"));
+        assert!(is_busy(reject));
+        assert!(m.payloads.iter().any(|p| p.is("private", "urn:xmpp:carbons:2")));
+        assert!(!is_busy(&jmi("reject", "s1")));
+    }
 
     const OFFER: &str = "v=0\r\no=- 123 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\n\
 m=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:uf\r\na=ice-pwd:pw\r\n\

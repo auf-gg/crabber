@@ -309,9 +309,9 @@ impl Actor {
                 self.iq(to, self.jingle("transport-info", &sid).append(content).build());
             }
             Msg::PcState(sid, state) => match state {
-                RTCPeerConnectionState::Connected => {
+                RTCPeerConnectionState::Connected | RTCPeerConnectionState::Disconnected => {
                     if let Some(p) = self.peer_mut(&sid) {
-                        p.connected = true;
+                        p.connected = state == RTCPeerConnectionState::Connected;
                     }
                     self.emit_peer(&sid);
                 }

@@ -12,6 +12,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     color_picker::ColorSelect,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    spinner::Spinner,
     resizable::{resizable_panel, v_resizable},
     slider::{Slider, SliderState},
     switch::Switch,
@@ -602,6 +603,7 @@ fn call_status(call: &crate::app::CallUi) -> String {
         CallState::Outgoing => t!("call.calling").to_string(),
         CallState::Incoming => t!("call.incoming").to_string(),
         CallState::Connecting => t!("call.connecting").to_string(),
+        CallState::Reconnecting => t!("call.reconnecting").to_string(),
         CallState::Active => {
             let secs = call.started.map_or(0, |s| s.elapsed().as_secs());
             let time = format!("{:02}:{:02}", secs / 60, secs % 60);
@@ -4036,6 +4038,7 @@ impl App {
             };
             let speaking = call.speaking[peer as usize];
             let shows = pic.is_some();
+            let reconnecting = peer && (call.state == CallState::Reconnecting || call.remote_stalled);
             div()
                 .id(if peer { "tile-peer" } else { "tile-me" })
                 .relative()
@@ -4069,6 +4072,21 @@ impl App {
                         .child(label)
                         .when(muted, |d| d.child(Icon::new(IconName::MicOff).size(dp(12.)).text_color(p.danger))),
                 )
+                .when(reconnecting, |d| {
+                    d.child(
+                        v_flex()
+                            .absolute()
+                            .inset_0()
+                            .gap_2()
+                            .items_center()
+                            .justify_center()
+                            .bg(black().opacity(0.55))
+                            .text_color(white())
+                            .text_sm()
+                            .child(Spinner::new().color(white()))
+                            .child(t!("call.reconnecting")),
+                    )
+                })
         };
         // Only a picture is worth enlarging: a tile without one isn't clickable, and one that lost
         // its picture goes back into the grid.
@@ -4174,7 +4192,7 @@ impl App {
 
         let (muted, deafened, sending) = (call.muted, call.deafened, call.sending);
         // Video can be turned on once the call is up, or while ringing out a video call.
-        let can_video = call.video || matches!(call.state, CallState::Connecting | CallState::Active);
+        let can_video = call.video || matches!(call.state, CallState::Connecting | CallState::Active | CallState::Reconnecting);
         let toggle_src = move |src: Source| if sending == Some(src) { None } else { Some(src) };
 
         let mic_menu = {

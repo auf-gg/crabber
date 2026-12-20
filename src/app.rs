@@ -363,6 +363,8 @@ pub struct CallUi {
     /// Latest decoded frames: the peer's picture and our preview.
     pub remote: Option<Arc<RenderImage>>,
     pub local: Option<Arc<RenderImage>>,
+    /// The peer's picture is up but its frames have stopped for a moment.
+    pub remote_stalled: bool,
     /// Who is talking, and when each side was last loud: [us, peer].
     pub speaking: [bool; 2],
     pub loud: [Option<Instant>; 2],
@@ -387,6 +389,7 @@ impl CallUi {
             sending: None,
             remote: None,
             local: None,
+            remote_stalled: false,
             speaking: [false; 2],
             loud: [None; 2],
             view_restored: false,
@@ -1427,7 +1430,8 @@ impl App {
                         let had = targets[i].as_deref().map(Option::is_some);
                         let (frame, live, (w, h)) = {
                             let mut sl = slot.lock().unwrap();
-                            let live = sl.at.is_some_and(|t| t.elapsed().as_secs() < 3);
+                            // A short break in the peer's video keeps its last picture (no cue).
+                            let live = sl.at.is_some_and(|t| t.elapsed().as_secs() < 5);
                             (sl.frame.take(), live, sl.size)
                         };
                         let keep = targets[i].is_some() && if i == 0 { live } else { sending };
@@ -1459,6 +1463,13 @@ impl App {
                         {
                             crabber::audio::cue(has);
                         }
+                    }
+                    // The peer's frames stopped for a moment: "reconnecting" over its picture.
+                    if let Some(c) = s.call.as_mut() {
+                        let late = FRAMES.remote.lock().unwrap().at.is_some_and(|t| t.elapsed().as_millis() >= 1500);
+                        let stalled = late && c.remote.is_some();
+                        changed |= stalled != c.remote_stalled;
+                        c.remote_stalled = stalled;
                     }
                     // Who is talking: louder than the threshold, held a moment so words don't flicker.
                     let levels = [crabber::audio::take_level(false), crabber::audio::take_level(true)];
